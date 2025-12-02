@@ -1,9 +1,10 @@
 import sys
 sys.path.insert(0, './yolov5')
-
-from yolov5.utils.google_utils import attempt_download
+import numpy as np
+import pandas as pd
+from yolov5.utils.downloads import attempt_download
 from yolov5.models.experimental import attempt_load
-from yolov5.utils.datasets import LoadImages, LoadStreams
+from yolov5.utils.dataloaders import LoadImages, LoadStreams
 from yolov5.utils.general import check_img_size, non_max_suppression, scale_coords, \
     check_imshow
 from yolov5.utils.torch_utils import select_device, time_synchronized
@@ -18,12 +19,20 @@ from pathlib import Path
 import cv2
 import torch
 import torch.backends.cudnn as cudnn
-
-
+from tqdm import tqdm
+import logging
+import threading
+# 配置日志记录,并确保日志信息输出到控制台和文件
+# 让日志记录同时输出到控制台和文件，但是控制台显示warning以上级别的信息，文件记录info以上级别的信息
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+# 设置控制台日志级别为WARNING
+console_handler = logging.StreamHandler()
+console_handler.setLevel(logging.WARNING)
+logger.addHandler(console_handler)
+# 以上是固定的日志配置代码，__name__代表当前模块名称
 
 palette = (2 ** 11 - 1, 2 ** 15 - 1, 2 ** 20 - 1)
-
-
 def xyxy_to_xywh(*xyxy):
     """" Calculates the relative bounding box from absolute pixel values. """
     bbox_left = min([xyxy[0].item(), xyxy[2].item()])
@@ -57,7 +66,7 @@ def compute_color_for_labels(label):
     return tuple(color)
 
 
-def draw_boxes(img, bbox, identities=None, offset=(0, 0)):
+def draw_boxes(img, bbox, identities=None, offset=(0, 0), labels = None):
     for i, box in enumerate(bbox):
         x1, y1, x2, y2 = [int(i) for i in box]
         x1 += offset[0]
@@ -66,8 +75,9 @@ def draw_boxes(img, bbox, identities=None, offset=(0, 0)):
         y2 += offset[1]
         # box text and bar
         id = int(identities[i]) if identities is not None else 0
+        label = int(labels[i]) if labels is not None else 0
         color = compute_color_for_labels(id)
-        label = '{}{:d}'.format("", id)
+        label = f"id:{id},label:{label}"
         t_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_PLAIN, 2, 2)[0]
         cv2.rectangle(img, (x1, y1), (x2, y2), color, 3)
         cv2.rectangle(
@@ -77,13 +87,77 @@ def draw_boxes(img, bbox, identities=None, offset=(0, 0)):
     return img
 
 
+def count_frame(path):
+    if not os.path.isdir(path):
+        cap = cv2.VideoCapture(path)
+        n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if n > 0:
+            return n
+        else:
+            Warning.warn("Failed to get frame count from video. Return Zero!")
+    else:
+        return len(os.listdir(path))
+
+stop_event = threading.Event()
+def generate_brake_df(source_path, output_path, analyze_time, video_frame_rate=25):
+    time.sleep(300) # 不管无论如何，反正都得停止15秒才开始计数，这是为了防止还没有生成视频就。。。这个地方写的很烂，后人看到可以优化一下。
+    while not stop_event.is_set():  # 每5秒钟更新一次数据
+        source_item = Path(source_path)
+        output_item = Path(output_path)
+        file_name = source_item.stem + ".txt"
+        path = output_item / file_name
+        all_df = pd.read_table(path, names=['frame_id', 'track_id', 'x', 'y', 'w', 'h', 'cls','3d_x','3d_y','3d_z','none_sense'],sep=" ")
+        all_brake_info = []
+        for track_id, df in all_df.groupby('track_id'):
+            # 统计class为1的数量
+            cls_series = df['cls']
+            brake_length = len(cls_series[cls_series == 1])
+            # 用pd操作统计class连续为1的最大长度
+            max_consecutive_ones = cls_series.groupby((cls_series != 1).cumsum()).cumcount().where(cls_series == 1).max() + 1
+            # 总长度大于25直接判定为刹车，class连续为1的最大长度大于3也算刹车
+            is_brake = 0
+            brake_start_frame = -1
+            brake_end_frame = -1
+            is_ok = 0
+            if len(df) >= 10: # trackid本身连续存在的最长时间必须超过10帧,不然不计数
+                is_ok = 1
+                if (brake_length >= 25) or (max_consecutive_ones >= 5):
+                    is_brake = 1
+                    # 记录下刹车的起止帧
+                    brake_start_frame = df[cls_series == 1].iloc[0]['frame_id']
+                    brake_end_frame = df[cls_series == 1].iloc[-1]['frame_id']
+                    # 建立一个df来保存刹车信息
+            brake_info_list = [track_id, is_brake, is_ok , brake_start_frame, brake_end_frame, brake_length, max_consecutive_ones]
+            all_brake_info.append(brake_info_list)
+        # 将变量名字转化为表头
+        columns = ['track_id', 'is_brake', 'is_ok', 'brake_start_frame', 'brake_end_frame', 'brake_length', 'max_consecutive_ones']
+        brake_info_df = pd.DataFrame(all_brake_info, columns=columns)
+        try:
+            brake_info_df.to_csv(output_item / (source_item.stem + ".csv"))
+        except:
+            logging.error("Please Check the Permission of the csv file! JUST CLOSE IT!")
+        brake_info_df['brake_start_time'] = brake_info_df['brake_start_frame'] / video_frame_rate
+        brake_info_df['brake_end_time'] = brake_info_df['brake_end_frame'] / video_frame_rate
+        total_tracks = len(brake_info_df)
+        valid_tracks = len(brake_info_df[brake_info_df['is_ok'] == 1])
+        brake_tracks = len(brake_info_df[brake_info_df['is_brake'] == 1])
+        brake_rate = brake_tracks / valid_tracks if valid_tracks > 0 else 0
+        logging.warning(f"Total tracks: {total_tracks}")
+        logging.warning(f"Valid tracks (length >= 10 frames): {valid_tracks}")
+        logging.warning(f"Tracks with braking behavior: {brake_tracks}")
+        logging.warning(f"Braking rate: {brake_rate:.2%}")
+        time.sleep(analyze_time)
+
+
 def detect(opt):
-    out, source, yolo_weights, deep_sort_weights, show_vid, save_vid, save_txt, imgsz, evaluate = \
+    out, source, yolo_weights, deep_sort_weights, show_vid, save_vid, save_txt, imgsz, evaluate, analyze_time = \
         opt.output, opt.source, opt.yolo_weights, opt.deep_sort_weights, opt.show_vid, opt.save_vid, \
-            opt.save_txt, opt.img_size, opt.evaluate
+            opt.save_txt, opt.img_size, opt.evaluate, opt.analyze_time  
     webcam = source == '0' or source.startswith(
         'rtsp') or source.startswith('http') or source.endswith('.txt')
-
+    thread = threading.Thread(target=generate_brake_df, args=(source, out, analyze_time, 25))
+    logging.info("The analyzer was initiated properly!")
+    thread.start()
     # initialize deepsort
     cfg = get_config()
     cfg.merge_from_file(opt.config_deepsort)
@@ -107,7 +181,7 @@ def detect(opt):
     half = device.type != 'cpu'  # half precision only supported on CUDA
 
     # Load model
-    model = attempt_load(yolo_weights, map_location=device)  # load FP32 model
+    model = attempt_load(yolo_weights, device=device)  # load FP32 model
     stride = int(model.stride.max())  # model stride
     imgsz = check_img_size(imgsz, s=stride)  # check img_size
     names = model.module.names if hasattr(model, 'module') else model.names  # get class names
@@ -136,10 +210,12 @@ def detect(opt):
 
     save_path = str(Path(out))
     # extract what is in between the last '/' and last '.'
-    txt_file_name = source.split('/')[-1].split('.')[0]
+    
+    txt_file_name = Path(source).name.split(".")[0]
     txt_path = str(Path(out)) + '/' + txt_file_name + '.txt'
+    # txt_path = txt_file_name + '.txt'
 
-    for frame_idx, (path, img, im0s, vid_cap) in enumerate(dataset):
+    for frame_idx, (path, img, im0s, vid_cap, s) in tqdm(enumerate(dataset),total=count_frame(source)):
         img = torch.from_numpy(img).to(device)
         img = img.half() if half else img.float()  # uint8 to fp16/32
         img /= 255.0  # 0 - 255 to 0.0 - 1.0
@@ -177,7 +253,7 @@ def detect(opt):
 
                 xywh_bboxs = []
                 confs = []
-
+                clss = []
                 # Adapt detections to deep sort input format
                 for *xyxy, conf, cls in det:
                     # to deep sort format
@@ -185,18 +261,21 @@ def detect(opt):
                     xywh_obj = [x_c, y_c, bbox_w, bbox_h]
                     xywh_bboxs.append(xywh_obj)
                     confs.append([conf.item()])
+                    clss.append(cls.item())
 
                 xywhs = torch.Tensor(xywh_bboxs)
                 confss = torch.Tensor(confs)
-
+                clss = torch.Tensor(clss)
                 # pass detections to deepsort
-                outputs = deepsort.update(xywhs, confss, im0)
+                outputs = deepsort.update(xywhs, confss, im0, clss)
 
+                # outputs = np.column_stack((outputs,clss))
                 # draw boxes for visualization
                 if len(outputs) > 0:
                     bbox_xyxy = outputs[:, :4]
-                    identities = outputs[:, -1]
-                    draw_boxes(im0, bbox_xyxy, identities)
+                    identities = outputs[:, -2]
+                    labels = outputs[:, -1]
+                    draw_boxes(im0, bbox_xyxy, identities, labels = labels)
                     # to MOT format
                     tlwh_bboxs = xyxy_to_tlwh(bbox_xyxy)
 
@@ -207,17 +286,19 @@ def detect(opt):
                             bbox_left = tlwh_bbox[1]
                             bbox_w = tlwh_bbox[2]
                             bbox_h = tlwh_bbox[3]
-                            identity = output[-1]
+                            identity = output[-2]
+                            cls = output[-1]
                             with open(txt_path, 'a') as f:
                                 f.write(('%g ' * 10 + '\n') % (frame_idx, identity, bbox_top,
-                                                            bbox_left, bbox_w, bbox_h, -1, -1, -1, -1))  # label format
+                                                            bbox_left, bbox_w, bbox_h, cls, -1, -1, -1))  # label format
 
             else:
                 deepsort.increment_ages()
 
             # Print time (inference + NMS)
-            print('%sDone. (%.3fs)' % (s, t2 - t1))
-
+            # print('%sDone. (%.3fs)' % (s, t2 - t1))
+            logging.info(f"{s}Done. ({(t2 - t1):.3f}s)")
+            # 输出信息到日志文件
             # Stream results
             if show_vid:
                 cv2.imshow(p, im0)
@@ -245,8 +326,14 @@ def detect(opt):
         print('Results saved to %s' % os.getcwd() + os.sep + out)
         if platform == 'darwin':  # MacOS
             os.system('open ' + save_path)
-
     print('Done. (%.3fs)' % (time.time() - t0))
+    def stop_thread():
+        stop_event.set()
+        thread.join(timeout=5)
+        if thread.is_alive():
+            logging.warning("Thread don't end rightly! So we end it!")
+    time.sleep(5)
+    stop_thread()
 
 
 if __name__ == '__main__':
@@ -270,6 +357,7 @@ if __name__ == '__main__':
     parser.add_argument('--augment', action='store_true', help='augmented inference')
     parser.add_argument('--evaluate', action='store_true', help='augmented inference')
     parser.add_argument("--config_deepsort", type=str, default="deep_sort_pytorch/configs/deep_sort.yaml")
+    parser.add_argument("--analyze_time", type=int,default=100, help='Analyze data and count the braked vehicles') # 默认每100秒分析一次
     args = parser.parse_args()
     args.img_size = check_img_size(args.img_size)
 

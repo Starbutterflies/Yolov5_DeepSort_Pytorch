@@ -64,7 +64,7 @@ class Track:
     """
 
     def __init__(self, mean, covariance, track_id, n_init, max_age,
-                 feature=None):
+                 feature=None, cls = None):
         self.mean = mean
         self.covariance = covariance
         self.track_id = track_id
@@ -76,7 +76,7 @@ class Track:
         self.features = []
         if feature is not None:
             self.features.append(feature)
-
+        self.cls = cls
         self._n_init = n_init
         self._max_age = max_age
 
@@ -138,6 +138,7 @@ class Track:
             The associated detection.
 
         """
+        self.cls = detection.cls
         self.mean, self.covariance = kf.update(
             self.mean, self.covariance, detection.to_xyah())
         self.features.append(detection.feature)

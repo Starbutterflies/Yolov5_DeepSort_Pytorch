@@ -1,0 +1,1 @@
+python track.py --source "%{file_name}%" --yolo_weights best.pt --output inference/output/%{out_name}% --img 1024 --device 0 --save-vid --save-txt

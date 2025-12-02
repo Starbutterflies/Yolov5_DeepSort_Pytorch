@@ -15,21 +15,21 @@ class DeepSort(object):
         self.min_confidence = min_confidence
         self.nms_max_overlap = nms_max_overlap
 
-        self.extractor = Extractor(model_path, use_cuda=use_cuda)
+        self.extractor = Extractor(model_path, use_cuda=use_cuda) # 装载了REID模型
 
         max_cosine_distance = max_dist
         metric = NearestNeighborDistanceMetric(
-            "cosine", max_cosine_distance, nn_budget)
+            "cosine", max_cosine_distance, nn_budget) # 一个用来计算距离的玩意儿
         self.tracker = Tracker(
-            metric, max_iou_distance=max_iou_distance, max_age=max_age, n_init=n_init)
+            metric, max_iou_distance=max_iou_distance, max_age=max_age, n_init=n_init) # 跟踪器
 
-    def update(self, bbox_xywh, confidences, ori_img):
-        self.height, self.width = ori_img.shape[:2]
+    def update(self, bbox_xywh, confidences, ori_img, clss = None):
+        self.height, self.width = ori_img.shape[:2] # 获取形状
         # generate detections
-        features = self._get_features(bbox_xywh, ori_img)
+        features = self._get_features(bbox_xywh, ori_img) #获取当前bbox的特征
         bbox_tlwh = self._xywh_to_tlwh(bbox_xywh)
-        detections = [Detection(bbox_tlwh[i], conf, features[i]) for i, conf in enumerate(
-            confidences) if conf > self.min_confidence]
+        detections = [Detection(bbox_tlwh[i], conf, features[i], clss[i]) for i, conf in enumerate(
+            confidences) if conf > self.min_confidence] #筛选，大于min_confidence的才保留并构造成Detection对象，存储其坐标，置信度，人的特征
 
         # run on non-maximum supression
         boxes = np.array([d.tlwh for d in detections])
@@ -44,10 +44,12 @@ class DeepSort(object):
         for track in self.tracker.tracks:
             if not track.is_confirmed() or track.time_since_update > 1:
                 continue
+   
             box = track.to_tlwh()
             x1, y1, x2, y2 = self._tlwh_to_xyxy(box)
             track_id = track.track_id
-            outputs.append(np.array([x1, y1, x2, y2, track_id], dtype=np.int))
+            cls = track.cls
+            outputs.append(np.array([x1, y1, x2, y2, track_id, cls], dtype=np.int64))
         if len(outputs) > 0:
             outputs = np.stack(outputs, axis=0)
         return outputs
